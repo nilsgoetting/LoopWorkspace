@@ -1,4 +1,4 @@
-name: Meal-entry UI simulator validation
+name: Meal-entry beta 3.17.1 build and validation
 on:
   push:
     branches:
@@ -8,7 +8,7 @@ permissions:
 jobs:
   simulator-validation:
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v5
         with:
@@ -23,7 +23,18 @@ jobs:
           git -C Loop apply --check ../validation/meal-entry-ui.patch
           git -C Loop apply ../validation/meal-entry-ui.patch
           git -C Loop diff --check
+      - name: Set candidate version for isolated build
+        run: |
+          set -euo pipefail
+          grep -Fx 'LOOP_MARKETING_VERSION = 3.17.0' VersionOverride.xcconfig
+          sed -i '' 's/^LOOP_MARKETING_VERSION = 3\.17\.0$/LOOP_MARKETING_VERSION = 3.17.1/' VersionOverride.xcconfig
+          grep -Fx 'LOOP_MARKETING_VERSION = 3.17.1' VersionOverride.xcconfig
       - name: Run existing and added mock bolus-entry tests in iOS Simulator
         run: |
           set -euo pipefail
           xcodebuild -workspace LoopWorkspace.xcworkspace -scheme LoopWorkspace -destination 'platform=iOS Simulator,name=iPhone 17' -collect-test-diagnostics never -only-testing:LoopTests/BolusEntryViewModelTests test CODE_SIGNING_ALLOWED=NO
+
+      - name: Compile candidate for iPhone without signing or distribution
+        run: |
+          set -euo pipefail
+          xcodebuild -workspace LoopWorkspace.xcworkspace -scheme LoopWorkspace -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build
