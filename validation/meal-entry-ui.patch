@@ -1,0 +1,116 @@
+diff --git a/Loop/View Models/BolusEntryViewModel.swift b/Loop/View Models/BolusEntryViewModel.swift
+index b16327b..8dbc950 100644
+--- a/Loop/View Models/BolusEntryViewModel.swift	
++++ b/Loop/View Models/BolusEntryViewModel.swift	
+@@ -725,6 +725,19 @@ final class BolusEntryViewModel: ObservableObject {
+         return formatBolusAmount(amount)
+     }
+ 
++    // Keep the displayed recommendation independent of the manually entered meal bolus.
++    // Preserve the existing reset on recommendation changes after the user edits the field.
++    func bolusFieldTextForRecommendation(_ recommendation: LoopQuantity?, editedBolusAmount: Bool) -> String {
++        if editedBolusAmount {
++            return "0"
++        }
++        if carbEntryChange != nil {
++            return ""
++        }
++        let amount = recommendation?.doubleValue(for: .internationalUnit) ?? 0
++        return amount == 0 ? "" : formatBolusAmount(amount)
++    }
++
+     func updateEnteredBolus(_ enteredBolusString: String) {
+         updateEnteredBolus(bolusAmountFormatter.number(from: enteredBolusString)?.doubleValue)
+     }
+diff --git a/Loop/Views/BolusEntryView.swift b/Loop/Views/BolusEntryView.swift
+index 25e5f59..275643a 100644
+--- a/Loop/Views/BolusEntryView.swift
++++ b/Loop/Views/BolusEntryView.swift
+@@ -65,20 +65,10 @@ struct BolusEntryView: View {
+         .supportedInterfaceOrientations(.portrait)
+         .alert(item: self.$viewModel.activeAlert, content: self.alert(for:))
+         .onReceive(self.viewModel.$recommendedBolus) { recommendation in
+-            // If the recommendation changes, and the user has not edited the bolus amount, update the bolus amount
+-            let amount = recommendation?.doubleValue(for: .internationalUnit) ?? 0
+-            if !editedBolusAmount {
+-                var newEnteredBolusString: String
+-                if amount == 0 {
+-                    newEnteredBolusString = ""
+-                } else {
+-                    newEnteredBolusString = viewModel.formatBolusAmount(amount)
+-                }
+-                enteredBolusStringBinding.wrappedValue = newEnteredBolusString
+-            } else {
+-                // If the recommendation changes, and the user has edited the bolus amount, set the bolus amount to 0
+-                enteredBolusStringBinding.wrappedValue = "0"
+-            }
++            enteredBolusStringBinding.wrappedValue = viewModel.bolusFieldTextForRecommendation(
++                recommendation,
++                editedBolusAmount: editedBolusAmount
++            )
+         }
+         .task {
+             await self.viewModel.generateRecommendationAndStartObserving()
+diff --git a/LoopTests/ViewModels/BolusEntryViewModelTests.swift b/LoopTests/ViewModels/BolusEntryViewModelTests.swift
+index d6519d3..66bd7ba 100644
+--- a/LoopTests/ViewModels/BolusEntryViewModelTests.swift
++++ b/LoopTests/ViewModels/BolusEntryViewModelTests.swift
+@@ -318,6 +318,58 @@ class BolusEntryViewModelTests: XCTestCase {
+         XCTAssertNil(bolusEntryViewModel.activeNotice)
+     }
+             
++    func testMealRecommendationRemainsVisibleWithoutPrefill() async throws {
++        await setUpViewModel(carbEntryChange: .add(mockPotentialCarbEntry))
++        delegate.recommendationResult = .success(ManualBolusRecommendation(amount: 1.25))
++        await bolusEntryViewModel.update()
++
++        XCTAssertEqual(bolusEntryViewModel.recommendedBolusAmount, 1.25)
++        XCTAssertEqual(bolusEntryViewModel.recommendedBolusString, bolusEntryViewModel.formatBolusAmount(1.25))
++        let field = bolusEntryViewModel.bolusFieldTextForRecommendation(
++            bolusEntryViewModel.recommendedBolus, editedBolusAmount: false)
++        XCTAssertEqual(field, "")
++        bolusEntryViewModel.updateEnteredBolus(field)
++        XCTAssertEqual(bolusEntryViewModel.enteredBolusAmount, 0)
++        XCTAssertEqual(bolusEntryViewModel.actionButtonAction, .saveWithoutBolusing)
++
++        delegate.addCarbEntryResult = .success(mockFinalCarbEntry)
++        let success = await bolusEntryViewModel.saveAndDeliver()
++        XCTAssertTrue(success)
++        XCTAssertEqual([mockPotentialCarbEntry], delegate.carbEntriesAdded)
++        XCTAssertNil(delegate.enactedBolusUnits)
++        XCTAssertEqual(delegate.bolusDosingDecisionsAdded.first?.0.manualBolusRequested, 0)
++    }
++
++    func testMealRecommendationRefreshDoesNotPrefill() async throws {
++        await setUpViewModel(carbEntryChange: .add(mockPotentialCarbEntry))
++        for amount in [1.25, 2.0] {
++            let recommendation = LoopQuantity(unit: .internationalUnit, doubleValue: amount)
++            let field = bolusEntryViewModel.bolusFieldTextForRecommendation(recommendation, editedBolusAmount: false)
++            bolusEntryViewModel.updateEnteredBolus(field)
++            XCTAssertEqual(bolusEntryViewModel.enteredBolusAmount, 0)
++        }
++    }
++
++    func testManualCorrectionPrefillAndEditedResetRemainUnchanged() {
++        let recommendation = LoopQuantity(unit: .internationalUnit, doubleValue: 1.25)
++        XCTAssertEqual(bolusEntryViewModel.bolusFieldTextForRecommendation(recommendation, editedBolusAmount: false),
++                       bolusEntryViewModel.formatBolusAmount(1.25))
++        XCTAssertEqual(bolusEntryViewModel.bolusFieldTextForRecommendation(recommendation, editedBolusAmount: true), "0")
++        XCTAssertEqual(bolusEntryViewModel.bolusFieldTextForRecommendation(nil, editedBolusAmount: false), "")
++    }
++
++    func testMealManualBolusEntryAndRecommendationReset() async {
++        await setUpViewModel(carbEntryChange: .add(mockPotentialCarbEntry))
++        bolusEntryViewModel.updateEnteredBolus(1.0)
++        XCTAssertEqual(bolusEntryViewModel.enteredBolusAmount, 1.0)
++        XCTAssertEqual(bolusEntryViewModel.actionButtonAction, .saveAndDeliver)
++        let updatedRecommendation = LoopQuantity(unit: .internationalUnit, doubleValue: 2.0)
++        let field = bolusEntryViewModel.bolusFieldTextForRecommendation(updatedRecommendation, editedBolusAmount: true)
++        bolusEntryViewModel.updateEnteredBolus(field)
++        XCTAssertEqual(bolusEntryViewModel.enteredBolusAmount, 0)
++        XCTAssertEqual(bolusEntryViewModel.actionButtonAction, .saveWithoutBolusing)
++    }
++
+     func testUpdateRecommendedBolusWithNotice() async throws {
+         delegate.settings.suspendThreshold = GlucoseThreshold(unit: .milligramsPerDeciliter, value: Self.exampleCGMGlucoseQuantity.doubleValue(for: .milligramsPerDeciliter))
+         XCTAssertFalse(bolusEntryViewModel.isBolusRecommended)

@@ -1,0 +1,29 @@
+name: Meal-entry UI simulator validation
+on:
+  push:
+    branches:
+      - beta-meal-ui-validation
+permissions:
+  contents: read
+jobs:
+  simulator-validation:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Select Xcode
+        run: sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer
+      - name: Verify source and apply isolated test patch
+        run: |
+          set -euo pipefail
+          test "$(git -C Loop rev-parse HEAD)" = "769e3a4f3ae29aee701e52e8a40693ac11f3fef6"
+          git -C Loop apply --check ../validation/meal-entry-ui.patch
+          git -C Loop apply ../validation/meal-entry-ui.patch
+          git -C Loop diff --check
+      - name: Run existing and added mock bolus-entry tests in iOS Simulator
+        run: |
+          set -euo pipefail
+          xcodebuild -workspace LoopWorkspace.xcworkspace -scheme LoopWorkspace -destination 'platform=iOS Simulator,name=iPhone 17' -collect-test-diagnostics never -only-testing:LoopTests/BolusEntryViewModelTests test CODE_SIGNING_ALLOWED=NO
