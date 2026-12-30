@@ -29,22 +29,30 @@ jobs:
           grep -Fx 'LOOP_MARKETING_VERSION = 3.17.0' VersionOverride.xcconfig
           sed -i '' 's/^LOOP_MARKETING_VERSION = 3\.17\.0$/LOOP_MARKETING_VERSION = 3.17.1/' VersionOverride.xcconfig
           grep -Fx 'LOOP_MARKETING_VERSION = 3.17.1' VersionOverride.xcconfig
-      - name: Build all listed plugin targets before copying them into the test app
-        run: |
-          set -euo pipefail
-          scheme=LoopWorkspace.xcworkspace/xcshareddata/xcschemes/LoopWorkspace.xcscheme
-          grep -F 'parallelizeBuildables = "YES"' "$scheme"
-          sed -i '' 's/parallelizeBuildables = "YES"/parallelizeBuildables = "NO"/' "$scheme"
-          grep -F 'parallelizeBuildables = "NO"' "$scheme"
-          git diff -- "$scheme"
       - name: Run existing and added mock bolus-entry tests in iOS Simulator
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/meal-ui-tests.log"
-          if xcodebuild -workspace LoopWorkspace.xcworkspace -scheme LoopWorkspace -destination 'platform=iOS Simulator,name=iPhone 17' -collect-test-diagnostics never -only-testing:LoopTests/BolusEntryViewModelTests test CODE_SIGNING_ALLOWED=NO > "$log" 2>&1; then
+          run_xcode() {
+            xcodebuild -workspace LoopWorkspace.xcworkspace -derivedDataPath "$RUNNER_TEMP/meal-ui-derived" -scheme LoopWorkspace -destination 'platform=iOS Simulator,name=iPhone 17' -collect-test-diagnostics never -only-testing:LoopTests/BolusEntryViewModelTests test CODE_SIGNING_ALLOWED=NO > "$log" 2>&1
+          }
+          status=0
+          run_xcode || status=$?
+          if [ "$status" -ne 0 ]; then
+            errors="$RUNNER_TEMP/meal-ui-tests-initial-errors.txt"
+            grep -E '(^error:|^xcodebuild: error:|:[0-9]+(:[0-9]+)?: error:|^Test Case.*failed)' "$log" > "$errors" || true
+            if grep -Eq '^error: Framework .*did not contain an Info.plist' "$errors" &&
+               ! grep -Evq '^error: Framework .*did not contain an Info.plist' "$errors" &&
+               grep -q "Testing cancelled because the build failed" "$log"; then
+              echo "::notice::Incomplete plugin bundle during validation; retrying the unchanged build once with its existing products."
+              cat "$errors"
+              status=0
+              run_xcode || status=$?
+            fi
+          fi
+          if [ "$status" -eq 0 ]; then
             grep -E 'Test Case|Test Suite|Executed [0-9]+ test|TEST SUCCEEDED|Test run with' "$log" | tail -n 180 | cut -c1-500 || true
           else
-            status=$?
             details="$RUNNER_TEMP/meal-ui-tests-errors.txt"
             grep -E '(^error:|^xcodebuild: error:|:[0-9]+(:[0-9]+)?: error:|^Testing failed:|^Test Case.*failed|^The following build commands failed)' "$log" | head -n 12 | cut -c1-500 > "$details" || true
             if [ ! -s "$details" ]; then
@@ -62,10 +70,25 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/meal-ui-build.log"
-          if xcodebuild -workspace LoopWorkspace.xcworkspace -scheme LoopWorkspace -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build > "$log" 2>&1; then
+          run_xcode() {
+            xcodebuild -workspace LoopWorkspace.xcworkspace -derivedDataPath "$RUNNER_TEMP/meal-ui-derived" -scheme LoopWorkspace -configuration Release -destination 'generic/platform=iOS' CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build > "$log" 2>&1
+          }
+          status=0
+          run_xcode || status=$?
+          if [ "$status" -ne 0 ]; then
+            errors="$RUNNER_TEMP/meal-ui-build-initial-errors.txt"
+            grep -E '(^error:|^xcodebuild: error:|:[0-9]+(:[0-9]+)?: error:|^Test Case.*failed)' "$log" > "$errors" || true
+            if grep -Eq '^error: Framework .*did not contain an Info.plist' "$errors" &&
+               ! grep -Evq '^error: Framework .*did not contain an Info.plist' "$errors"; then
+              echo "::notice::Incomplete plugin bundle during validation; retrying the unchanged build once with its existing products."
+              cat "$errors"
+              status=0
+              run_xcode || status=$?
+            fi
+          fi
+          if [ "$status" -eq 0 ]; then
             grep -E 'BUILD SUCCEEDED' "$log" | tail -n 180 | cut -c1-500 || true
           else
-            status=$?
             details="$RUNNER_TEMP/meal-ui-build-errors.txt"
             grep -E '(^error:|^xcodebuild: error:|:[0-9]+(:[0-9]+)?: error:|^Testing failed:|^Test Case.*failed|^The following build commands failed)' "$log" | head -n 12 | cut -c1-500 > "$details" || true
             if [ ! -s "$details" ]; then
