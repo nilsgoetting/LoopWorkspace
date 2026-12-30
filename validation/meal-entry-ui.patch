@@ -55,7 +55,15 @@ diff --git a/LoopTests/ViewModels/BolusEntryViewModelTests.swift b/LoopTests/Vie
 index d6519d3..66bd7ba 100644
 --- a/LoopTests/ViewModels/BolusEntryViewModelTests.swift
 +++ b/LoopTests/ViewModels/BolusEntryViewModelTests.swift
-@@ -318,6 +318,58 @@ class BolusEntryViewModelTests: XCTestCase {
+@@ -12,6 +12,7 @@
+ import LoopKit
+ import LoopKitUI
+ import SwiftUI
++import UIKit
+ import XCTest
+ 
+ @testable import Loop
+@@ -318,6 +319,142 @@ class BolusEntryViewModelTests: XCTestCase {
          XCTAssertNil(bolusEntryViewModel.activeNotice)
      }
              
@@ -110,6 +118,90 @@ index d6519d3..66bd7ba 100644
 +        XCTAssertEqual(bolusEntryViewModel.enteredBolusAmount, 0)
 +        XCTAssertEqual(bolusEntryViewModel.actionButtonAction, .saveWithoutBolusing)
 +    }
++
++// Host the real SwiftUI bolus entry view in a simulator window. The view model
++    // uses only this test class's mock data and mock delivery delegates.
++    private func withHostedBolusEntryView(_ body: @MainActor (UIWindow) async throws -> Void) async throws {
++        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
++        let previousWindow = scene.windows.first(where: { $0.isKeyWindow })
++        let window = UIWindow(windowScene: scene)
++        let host = UIHostingController(rootView: NavigationStack {
++            BolusEntryView(viewModel: bolusEntryViewModel)
++                .environmentObject(DisplayGlucosePreference(displayGlucoseUnit: .milligramsPerDeciliter))
++        })
++        window.frame = scene.coordinateSpace.bounds
++        window.rootViewController = host
++        window.makeKeyAndVisible()
++        defer {
++            window.isHidden = true
++            previousWindow?.makeKeyAndVisible()
++        }
++        try await body(window)
++    }
++
++    private func renderedBolusTextField(in root: UIView) -> UITextField? {
++        if let field = root as? UITextField, field.window != nil, !field.isHidden,
++           field.bounds.width > 0, field.bounds.height > 0 {
++            return field
++        }
++        for child in root.subviews {
++            if let field = renderedBolusTextField(in: child) { return field }
++        }
++        return nil
++    }
++
++    private func waitForRenderedBolusField(in window: UIWindow, condition: (UITextField) -> Bool) async throws -> UITextField {
++        for _ in 0..<60 {
++            window.layoutIfNeeded()
++            if let field = renderedBolusTextField(in: window), condition(field) { return field }
++            try await Task.sleep(nanoseconds: 100_000_000)
++        }
++        let field = try XCTUnwrap(renderedBolusTextField(in: window), "The actual SwiftUI bolus text field did not render.")
++        XCTFail("The rendered bolus field did not reach the expected state.")
++        return field
++    }
++
++    func testHostedMealEntryViewStartsWithZeroAndStaysZeroOnRefresh() async throws {
++        delegate.recommendationResult = .success(ManualBolusRecommendation(amount: 1.25))
++        await setUpViewModel(carbEntryChange: .add(mockPotentialCarbEntry))
++        try await withHostedBolusEntryView { window in
++            let field = try await waitForRenderedBolusField(in: window) {
++                ($0.text ?? "").isEmpty &&
++                self.bolusEntryViewModel.recommendedBolusAmount == 1.25 &&
++                self.bolusEntryViewModel.enteredBolusAmount == 0
++            }
++            XCTAssertEqual(field.text ?? "", "")
++            XCTAssertEqual(bolusEntryViewModel.recommendedBolusString, bolusEntryViewModel.formatBolusAmount(1.25))
++            XCTAssertEqual(bolusEntryViewModel.actionButtonAction, .saveWithoutBolusing)
++            delegate.recommendationResult = .success(ManualBolusRecommendation(amount: 2.0))
++            await bolusEntryViewModel.update()
++            _ = try await waitForRenderedBolusField(in: window) {
++                ($0.text ?? "").isEmpty &&
++                self.bolusEntryViewModel.recommendedBolusAmount == 2.0 &&
++                self.bolusEntryViewModel.enteredBolusAmount == 0
++            }
++            XCTAssertEqual(bolusEntryViewModel.actionButtonAction, .saveWithoutBolusing)
++            delegate.addCarbEntryResult = .success(mockFinalCarbEntry)
++            let saved = await bolusEntryViewModel.didPressActionButton()
++            XCTAssertTrue(saved)
++            XCTAssertEqual([mockPotentialCarbEntry], delegate.carbEntriesAdded)
++            XCTAssertNil(delegate.enactedBolusUnits)
++        }
++    }
++
++    func testHostedManualCorrectionViewStillPrefills() async throws {
++        delegate.recommendationResult = .success(ManualBolusRecommendation(amount: 1.25))
++        await setUpViewModel()
++        try await withHostedBolusEntryView { window in
++            let expected = bolusEntryViewModel.formatBolusAmount(1.25)
++            let field = try await waitForRenderedBolusField(in: window) {
++                $0.text == expected && self.bolusEntryViewModel.enteredBolusAmount == 1.25
++            }
++            XCTAssertEqual(field.text, expected)
++            XCTAssertEqual(bolusEntryViewModel.actionButtonAction, .deliver)
++        }
++    }
++
 +
      func testUpdateRecommendedBolusWithNotice() async throws {
          delegate.settings.suspendThreshold = GlucoseThreshold(unit: .milligramsPerDeciliter, value: Self.exampleCGMGlucoseQuantity.doubleValue(for: .milligramsPerDeciliter))
