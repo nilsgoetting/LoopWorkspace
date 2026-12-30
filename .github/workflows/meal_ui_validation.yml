@@ -8,7 +8,7 @@ permissions:
 jobs:
   simulator-validation:
     runs-on: xcode-27
-    timeout-minutes: 65
+    timeout-minutes: 100
     steps:
       - uses: actions/checkout@v5
         with:
@@ -29,6 +29,14 @@ jobs:
           grep -Fx 'LOOP_MARKETING_VERSION = 3.17.0' VersionOverride.xcconfig
           sed -i '' 's/^LOOP_MARKETING_VERSION = 3\.17\.0$/LOOP_MARKETING_VERSION = 3.17.1/' VersionOverride.xcconfig
           grep -Fx 'LOOP_MARKETING_VERSION = 3.17.1' VersionOverride.xcconfig
+      - name: Build all listed plugin targets before copying them into the test app
+        run: |
+          set -euo pipefail
+          scheme=LoopWorkspace.xcworkspace/xcshareddata/xcschemes/LoopWorkspace.xcscheme
+          grep -F 'parallelizeBuildables = "YES"' "$scheme"
+          sed -i '' 's/parallelizeBuildables = "YES"/parallelizeBuildables = "NO"/' "$scheme"
+          grep -F 'parallelizeBuildables = "NO"' "$scheme"
+          git diff -- "$scheme"
       - name: Run existing and added mock bolus-entry tests in iOS Simulator
         run: |
           set -euo pipefail
@@ -38,7 +46,7 @@ jobs:
           else
             status=$?
             details="$RUNNER_TEMP/meal-ui-tests-errors.txt"
-            grep -Ei 'error:|failed:|XCTAssert|Unable to|Could not|Testing failed|Test Case.*failed|No such file|The following build commands failed' "$log" | head -n 12 | cut -c1-500 > "$details" || true
+            grep -E '(^error:|^xcodebuild: error:|:[0-9]+(:[0-9]+)?: error:|^Testing failed:|^Test Case.*failed|^The following build commands failed)' "$log" | head -n 12 | cut -c1-500 > "$details" || true
             if [ ! -s "$details" ]; then
               tail -n 18 "$log" | cut -c1-500 > "$details"
             fi
@@ -59,7 +67,7 @@ jobs:
           else
             status=$?
             details="$RUNNER_TEMP/meal-ui-build-errors.txt"
-            grep -Ei 'error:|failed:|XCTAssert|Unable to|Could not|Testing failed|Test Case.*failed|No such file|The following build commands failed' "$log" | head -n 12 | cut -c1-500 > "$details" || true
+            grep -E '(^error:|^xcodebuild: error:|:[0-9]+(:[0-9]+)?: error:|^Testing failed:|^Test Case.*failed|^The following build commands failed)' "$log" | head -n 12 | cut -c1-500 > "$details" || true
             if [ ! -s "$details" ]; then
               tail -n 18 "$log" | cut -c1-500 > "$details"
             fi
