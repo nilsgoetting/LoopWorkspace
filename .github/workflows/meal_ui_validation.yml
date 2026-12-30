@@ -33,8 +33,9 @@ jobs:
         run: |
           set -euo pipefail
           log="$RUNNER_TEMP/meal-ui-tests.log"
+          # Simulator only: Xcode must embed existing entitlements, using local ad-hoc signing without team, certificates or provisioning profiles.
           run_xcode() {
-            xcodebuild -workspace LoopWorkspace.xcworkspace -derivedDataPath "$RUNNER_TEMP/meal-ui-derived" -scheme LoopWorkspace -destination 'platform=iOS Simulator,name=iPhone 17' -collect-test-diagnostics never -only-testing:LoopTests/BolusEntryViewModelTests test CODE_SIGNING_ALLOWED=NO > "$log" 2>&1
+            xcodebuild -workspace LoopWorkspace.xcworkspace -derivedDataPath "$RUNNER_TEMP/meal-ui-derived" -scheme LoopWorkspace -destination 'platform=iOS Simulator,name=iPhone 17' -collect-test-diagnostics never -only-testing:LoopTests/BolusEntryViewModelTests test CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= PROVISIONING_PROFILE_SPECIFIER= > "$log" 2>&1
           }
           status=0
           run_xcode || status=$?
