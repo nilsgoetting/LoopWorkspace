@@ -1,6 +1,5 @@
-# Fresh workflow run after verified GH_PAT renewal and repository secret save; all preflight and internal-only guards unchanged.
-# Start this read-only preflight after repository Actions have been re-enabled.
-name: Internal TestFlight 3.17.1 bench build
+# Read-only verification after confirmed upload; no signing, upload, or distribution.
+name: Read-only TestFlight 3.17.1 availability verification
 on:
   push:
     branches:
@@ -17,31 +16,6 @@ jobs:
       FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
       FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
     steps:
-      - name: Verify existing private Match-Secrets read access (no repository changes)
-        env:
-          GH_PAT: ${{ secrets.GH_PAT }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          node <<'NODE'
-          const {GH_PAT,GITHUB_REPOSITORY_OWNER} = process.env;
-          if (!GH_PAT) { console.error('Existing GH_PAT secret is missing or empty.'); process.exit(1); }
-          (async()=>{
-            const r=await fetch('https://api.github.com/repos/'+encodeURIComponent(GITHUB_REPOSITORY_OWNER)+'/Match-Secrets', {headers:{authorization:'Bearer '+GH_PAT,accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'},redirect:'error'});
-            console.log('Match-Secrets metadata GET: HTTP '+r.status);
-            if(!r.ok) throw Error('Cannot read existing Match-Secrets repository with configured token');
-            const repo=await r.json();
-            if(repo.private!==true) throw Error('Signing repository must be private');
-            console.log('Existing private signing repository is accessible.');
-          })().catch(e=>{console.error(e.message);process.exit(1);});
-          NODE
-          auth="$(printf '%s:%s' "$GITHUB_REPOSITORY_OWNER" "$GH_PAT" | base64 -w0)"
-          echo "::add-mask::$auth"
-          if ! GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth" git ls-remote "https://github.com/$GITHUB_REPOSITORY_OWNER/Match-Secrets.git" >/dev/null 2>&1; then
-            echo "::error::Existing GH_PAT cannot read Git refs from Match-Secrets. No certificate changes attempted."
-            exit 1
-          fi
-          echo "Read-only Git access to signing repository verified."
       - name: Check existing Loop app, distribution scope and rollback availability (GET only)
         shell: bash
         run: |
@@ -106,170 +80,20 @@ jobs:
             const builds = await pages(url('/v1/builds', {'filter[app]':decodeURIComponent(id),'fields[builds]':'version,expired,expirationDate,processingState,preReleaseVersion,buildAudienceType','fields[preReleaseVersions]':'version','include':'preReleaseVersion',limit:'100'}),'Check existing builds');
             const versions = new Map(builds.included.filter(x=>x.type==='preReleaseVersions').map(x=>[x.id,x.attributes.version]));
             const available = builds.data.map(x=>({version:versions.get(x.relationships?.preReleaseVersion?.data?.id),build:x.attributes.version,expired:x.attributes.expired,expires:x.attributes.expirationDate,processingState:x.attributes.processingState,audience:x.attributes.buildAudienceType})).filter(x=>x.version==='3.17.0'||x.version==='3.17.1');
-            if(counts.length!==1 || groupTesterIds.size!==1 || counts[0].internal!==true || counts[0].automaticallyAllBuilds!==true || counts[0].publicLink===true || (appTesterCount!==null && appTesterCount!==1)) throw Error('Distribution is not restricted to the single existing internal tester');
-            if(!available.some(x=>x.version==='3.17.0' && x.build==='3' && x.expired===false && x.processingState==='VALID')) throw Error('Known fallback build is not available');
-            if(available.some(x=>x.version==='3.17.1')) throw Error('Candidate version already exists; inspect before proceeding');
-            console.log('Confirmed existing Loop app, one automatic internal tester, and valid fallback build.');
-            console.log(JSON.stringify({appTesterCount,groupTesterCount:groupTesterIds.size,groups:counts,builds:available}));
-          })().catch(e=>{console.error('Read-only preflight failed: '+e.message);process.exit(1);});
+            const candidate=builds.data.filter(x=>versions.get(x.relationships?.preReleaseVersion?.data?.id)==='3.17.1' && x.attributes.version==='4');
+            const fallback=available.filter(x=>x.version==='3.17.0' && x.build==='3' && x.processingState==='VALID' && x.expired===false);
+            if(candidate.length!==1) {console.log(JSON.stringify({candidateCount:candidate.length,builds:available,ready:false}));return;}
+            const b=candidate[0], bid=encodeURIComponent(b.id);
+            const groupBuilds=await Promise.all(groups.data.map(async g=>{
+              const rel=await pages(url('/v1/betaGroups/'+encodeURIComponent(g.id)+'/relationships/builds',{limit:'100'}),'Check group build membership');
+              return {internal:g.attributes.isInternalGroup,hasCandidate:rel.data.some(x=>x.id===b.id),hasFallback:rel.data.some(x=>builds.data.some(y=>y.id===x.id && y.attributes.version==='3' && versions.get(y.relationships?.preReleaseVersion?.data?.id)==='3.17.0'))};
+            }));
+            const info=await get(url('/v1/builds/'+bid,{'fields[builds]':'buildBetaDetail','include':'buildBetaDetail','fields[buildBetaDetails]':'internalBuildState,externalBuildState'}),'Read internal beta state');
+            const detail=info.included?.find(x=>x.type==='buildBetaDetails')?.attributes;
+            const direct=await pages(url('/v1/builds/'+bid+'/individualTesters',{'fields[betaTesters]':'state',limit:'100'}),'Check directly assigned testers');
+            const noOtherDirect=direct.data.every(t=>groupTesterIds.has(t.id));
+            const scope=counts.length===1 && counts[0].internal===true && counts[0].automaticallyAllBuilds===true && counts[0].publicLink!==true && groupTesterIds.size===1 && noOtherDirect;
+            const ready=scope && fallback.length===1 && b.attributes.processingState==='VALID' && b.attributes.expired===false && b.attributes.buildAudienceType==='INTERNAL_ONLY' && groupBuilds[0]?.hasCandidate===true && groupBuilds[0]?.hasFallback===true && detail?.internalBuildState==='IN_BETA_TESTING';
+            console.log(JSON.stringify({ready,builds:available,groupTesterCount:groupTesterIds.size,groups:counts,groupBuilds,directTesterCount:direct.data.length,noOtherDirect,internalBuildState:detail?.internalBuildState,externalBuildState:detail?.externalBuildState}));
+          })().catch(e=>{console.error('Read-only verification failed: '+e.message);process.exit(1);});
           NODE
-
-  signed-bench-build:
-    needs: preflight
-    runs-on: xcode-27
-    timeout-minutes: 100
-    env:
-      TEAMID: ${{ secrets.TEAMID }}
-      FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
-      FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
-      FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
-      GH_PAT: ${{ secrets.GH_PAT }}
-      MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
-      FASTLANE_SKIP_UPDATE_CHECK: true
-      MATCH_READONLY: true
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          submodules: recursive
-          persist-credentials: false
-      - name: Select validated Xcode and confirm internal-only export option
-        run: |
-          set -euo pipefail
-          sudo xcode-select --switch /Applications/Xcode_27.1.app/Contents/Developer
-          xcodebuild -help > "$RUNNER_TEMP/xcode-export-help.txt" 2>&1 || true
-          grep -A 3 'testFlightInternalTestingOnly' "$RUNNER_TEMP/xcode-export-help.txt"
-      - name: Apply exact previously validated UI patch and candidate version
-        run: |
-          set -euo pipefail
-          test "$(git -C Loop rev-parse HEAD)" = "769e3a4f3ae29aee701e52e8a40693ac11f3fef6"
-          test "$(git hash-object validation/meal-entry-ui.patch)" = "07c5663ce7b8a6820630e43cf611784d998b8e81"
-          git -C Loop apply --check ../validation/meal-entry-ui.patch
-          git -C Loop apply ../validation/meal-entry-ui.patch
-          git -C Loop diff --check
-          grep -Fx 'LOOP_MARKETING_VERSION = 3.17.0' VersionOverride.xcconfig
-          sed -i '' 's/^LOOP_MARKETING_VERSION = 3\.17\.0$/LOOP_MARKETING_VERSION = 3.17.1/' VersionOverride.xcconfig
-          grep -Fx 'LOOP_MARKETING_VERSION = 3.17.1' VersionOverride.xcconfig
-      - name: Restrict the existing Fastlane build lane in this ephemeral runner
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          from pathlib import Path
-          p=Path("fastlane/Fastfile")
-          s=p.read_text()
-          def once(a,b):
-              global s
-              if s.count(a)!=1: raise RuntimeError("Unexpected Fastfile structure")
-              s=s.replace(a,b,1)
-          once('previous_build_number = latest_testflight_build_number(\n      app_identifier:', 'previous_build_number = latest_testflight_build_number(\n      version: "3.17.1",\n      initial_build_number: 3,\n      app_identifier:')
-          once('File.write(stage_file, \'match\')\n    match(\n      type: "appstore",', 'File.write(stage_file, \'match\')\n    match(\n      readonly: true,\n      type: "appstore",')
-          once('export_method: "app-store",\n      scheme:', 'export_method: "app-store",\n      export_options: {testFlightInternalTestingOnly: true, manageAppVersionAndBuildNumber: false},\n      scheme:')
-          once('skip_submission: false,','skip_submission: true,')
-          # Eliminate every certificate/identifier management lane from this run's Fastfile.
-          s=s.split('  desc "Provision Identifiers and Certificates"',1)[0]+'end\n'
-          p.write_text(s)
-          PY
-      - name: Install existing project dependencies
-        run: bundle install
-      - name: Build signed internal-only archive using existing read-only profiles
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/bench-build.log"
-          if ! bundle exec fastlane build_loop > "$log" 2>&1; then
-            grep -E '(^error:|^xcodebuild: error:|:[0-9]+(:[0-9]+)?: error:|\[!\]|BUILD FAILED|ARCHIVE FAILED|EXPORT FAILED)' "$log" | tail -n 20 | cut -c1-400 || true
-            echo "::error::Signed build failed. No certificate changes or upload attempted."
-            exit 1
-          fi
-          grep -i 'testFlightInternalTestingOnly' "$log" | head -n 5 || true
-          test -f Loop.ipa
-          python3 - <<'PY'
-          import zipfile,plistlib,re,os
-          with zipfile.ZipFile("Loop.ipa") as z:
-              candidates=[n for n in z.namelist() if re.fullmatch(r'Payload/[^/]+\.app/Info\.plist',n)]
-              if len(candidates)!=1: raise RuntimeError("Unexpected IPA structure")
-              info=plistlib.loads(z.read(candidates[0]))
-              assert info["CFBundleIdentifier"] == "com."+os.environ["TEAMID"]+".loopkit.Loop"
-              assert info["CFBundleShortVersionString"]=="3.17.1"
-              assert int(info["CFBundleVersion"])==4
-              print("Signed candidate verified: 3.17.1, build 4; same existing app.")
-          PY
-      - name: Recheck single internal tester and fallback immediately before upload
-        shell: bash
-        run: |
-          set -euo pipefail
-          node <<'NODE'
-          const crypto = require('node:crypto');
-          const origin = 'https://api.appstoreconnect.apple.com';
-          const { TEAMID, FASTLANE_KEY_ID, FASTLANE_ISSUER_ID, FASTLANE_KEY } = process.env;
-          if (!TEAMID || !FASTLANE_KEY_ID || !FASTLANE_ISSUER_ID || !FASTLANE_KEY) {
-            console.error('Existing App Store Connect credentials are not available. No writes attempted.');
-            process.exit(1);
-          }
-          const enc = x => Buffer.from(JSON.stringify(x)).toString('base64url');
-          const now = Math.floor(Date.now()/1000);
-          const unsigned = enc({alg:'ES256', kid:FASTLANE_KEY_ID, typ:'JWT'}) + '.' + enc({
-            iss:FASTLANE_ISSUER_ID, iat:now, exp:now+600, aud:'appstoreconnect-v1'
-          });
-          const key = crypto.createPrivateKey(FASTLANE_KEY);
-          const jwt = unsigned + '.' + crypto.sign('sha256', Buffer.from(unsigned), {key, dsaEncoding:'ieee-p1363'}).toString('base64url');
-          async function get(url, label) {
-            const u = new URL(url, origin);
-            if (u.origin !== origin || !u.pathname.startsWith('/v1/')) throw Error('Unexpected API destination');
-            const r = await fetch(u, {method:'GET', headers:{authorization:'Bearer '+jwt}, redirect:'error'});
-            if (!r.ok) throw Error(label + ': HTTP ' + r.status);
-            return r.json();
-          }
-          function url(path, query) {
-            const u = new URL(path, origin);
-            for (const [k,v] of Object.entries(query)) u.searchParams.set(k,v);
-            return u.toString();
-          }
-          async function pages(first, label) {
-            const data = [], included = [];
-            let next=first;
-            for(let i=0;next && i<20;i++) {
-              const page = await get(next,label);
-              data.push(...(page.data||[])); included.push(...(page.included||[]));
-              next=page.links?.next;
-            }
-            if(next) throw Error(label+': incomplete pagination');
-            return {data,included};
-          }
-          (async()=>{
-            const apps = await pages(url('/v1/apps', {'filter[bundleId]':'com.'+TEAMID+'.loopkit.Loop','fields[apps]':'bundleId',limit:'20'}),'Find Loop');
-            if(apps.data.length!==1) throw Error('Expected exactly one existing Loop app');
-            const id = encodeURIComponent(apps.data[0].id);
-            const groups = await pages(url('/v1/apps/'+id+'/betaGroups', {'fields[betaGroups]':'isInternalGroup,hasAccessToAllBuilds,publicLinkEnabled',limit:'100'}),'Read beta groups');
-            const counts = [];
-          const groupTesterIds = new Set();
-            for (const group of groups.data) {
-              const testers=await pages(url('/v1/betaGroups/'+encodeURIComponent(group.id)+'/relationships/betaTesters',{limit:'100'}),'Count group testers');
-              for (const tester of testers.data) groupTesterIds.add(tester.id);
-            counts.push({internal:group.attributes.isInternalGroup,automaticallyAllBuilds:group.attributes.hasAccessToAllBuilds,publicLink:group.attributes.publicLinkEnabled,testerCount:testers.data.length});
-            }
-            console.log(JSON.stringify({groupTesterCount:groupTesterIds.size,groups:counts}));
-            // Some App Store Connect API keys cannot list app-level beta testers; group relationships still describe automatic access.
-            let appTesterCount=null;
-            try {
-              const unique=await pages(url('/v1/apps/'+id+'/betaTesters',{'fields[betaTesters]':'state',limit:'100'}),'Count app testers');
-              appTesterCount=unique.data.length;
-            } catch(e) { console.log('App-level tester listing unavailable: '+e.message); }
-            const builds = await pages(url('/v1/builds', {'filter[app]':decodeURIComponent(id),'fields[builds]':'version,expired,expirationDate,processingState,preReleaseVersion,buildAudienceType','fields[preReleaseVersions]':'version','include':'preReleaseVersion',limit:'100'}),'Check existing builds');
-            const versions = new Map(builds.included.filter(x=>x.type==='preReleaseVersions').map(x=>[x.id,x.attributes.version]));
-            const available = builds.data.map(x=>({version:versions.get(x.relationships?.preReleaseVersion?.data?.id),build:x.attributes.version,expired:x.attributes.expired,expires:x.attributes.expirationDate,processingState:x.attributes.processingState,audience:x.attributes.buildAudienceType})).filter(x=>x.version==='3.17.0'||x.version==='3.17.1');
-            if(counts.length!==1 || groupTesterIds.size!==1 || counts[0].internal!==true || counts[0].automaticallyAllBuilds!==true || counts[0].publicLink===true || (appTesterCount!==null && appTesterCount!==1)) throw Error('Distribution is not restricted to the single existing internal tester');
-            if(!available.some(x=>x.version==='3.17.0' && x.build==='3' && x.expired===false && x.processingState==='VALID')) throw Error('Known fallback build is not available');
-            if(available.some(x=>x.version==='3.17.1')) throw Error('Candidate version already exists; inspect before proceeding');
-            console.log('Confirmed existing Loop app, one automatic internal tester, and valid fallback build.');
-            console.log(JSON.stringify({appTesterCount,groupTesterCount:groupTesterIds.size,groups:counts,builds:available}));
-          })().catch(e=>{console.error('Read-only preflight failed: '+e.message);process.exit(1);});
-          NODE
-      - name: Upload internal-only bench-test candidate, without external submission
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/bench-upload.log"
-          if ! bundle exec fastlane release > "$log" 2>&1; then
-            grep -E '(^error:|\[!\]|ERROR ITMS-|Upload failed)' "$log" | tail -n 15 | cut -c1-400 || true
-            echo "::error::Upload not confirmed. Inspect App Store Connect before any retry."
-            exit 1
-          fi
-          echo "Upload accepted by Fastlane. Apple processing and internal-only audience still require verification."
