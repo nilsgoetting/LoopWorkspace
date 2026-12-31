@@ -1,3 +1,4 @@
+# Start this read-only preflight after repository Actions have been re-enabled.
 name: Read-only TestFlight bench-test preflight
 on:
   push:
