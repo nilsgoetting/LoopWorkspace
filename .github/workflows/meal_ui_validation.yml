@@ -16,6 +16,31 @@ jobs:
       FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
       FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
     steps:
+      - name: Verify existing private Match-Secrets read access (no repository changes)
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const {GH_PAT,GITHUB_REPOSITORY_OWNER} = process.env;
+          if (!GH_PAT) { console.error('Existing GH_PAT secret is missing or empty.'); process.exit(1); }
+          (async()=>{
+            const r=await fetch('https://api.github.com/repos/'+encodeURIComponent(GITHUB_REPOSITORY_OWNER)+'/Match-Secrets', {headers:{authorization:'Bearer '+GH_PAT,accept:'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'},redirect:'error'});
+            console.log('Match-Secrets metadata GET: HTTP '+r.status);
+            if(!r.ok) throw Error('Cannot read existing Match-Secrets repository with configured token');
+            const repo=await r.json();
+            if(repo.private!==true) throw Error('Signing repository must be private');
+            console.log('Existing private signing repository is accessible.');
+          })().catch(e=>{console.error(e.message);process.exit(1);});
+          NODE
+          auth="$(printf '%s:%s' "$GITHUB_REPOSITORY_OWNER" "$GH_PAT" | base64 -w0)"
+          echo "::add-mask::$auth"
+          if ! GIT_TERMINAL_PROMPT=0 GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraHeader GIT_CONFIG_VALUE_0="Authorization: Basic $auth" git ls-remote "https://github.com/$GITHUB_REPOSITORY_OWNER/Match-Secrets.git" >/dev/null 2>&1; then
+            echo "::error::Existing GH_PAT cannot read Git refs from Match-Secrets. No certificate changes attempted."
+            exit 1
+          fi
+          echo "Read-only Git access to signing repository verified."
       - name: Check existing Loop app, distribution scope and rollback availability (GET only)
         shell: bash
         run: |
