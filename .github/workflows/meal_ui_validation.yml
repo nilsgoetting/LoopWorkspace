@@ -1,4 +1,4 @@
-# Fresh workflow run after owner confirmed GH_PAT was replaced; all preflight and internal-only guards unchanged.
+# Fresh workflow run after verified GH_PAT renewal and repository secret save; all preflight and internal-only guards unchanged.
 # Start this read-only preflight after repository Actions have been re-enabled.
 name: Internal TestFlight 3.17.1 bench build
 on:
