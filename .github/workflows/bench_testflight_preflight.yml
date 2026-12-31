@@ -1,0 +1,77 @@
+name: Read-only TestFlight bench-test preflight
+on:
+  push:
+    branches:
+      - beta-bench-testflight-check
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    env:
+      TEAMID: ${{ secrets.TEAMID }}
+      FASTLANE_KEY_ID: ${{ secrets.FASTLANE_KEY_ID }}
+      FASTLANE_ISSUER_ID: ${{ secrets.FASTLANE_ISSUER_ID }}
+      FASTLANE_KEY: ${{ secrets.FASTLANE_KEY }}
+    steps:
+      - name: Check existing Loop app, distribution scope and rollback availability (GET only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          node <<'NODE'
+          const crypto = require('node:crypto');
+          const origin = 'https://api.appstoreconnect.apple.com';
+          const { TEAMID, FASTLANE_KEY_ID, FASTLANE_ISSUER_ID, FASTLANE_KEY } = process.env;
+          if (!TEAMID || !FASTLANE_KEY_ID || !FASTLANE_ISSUER_ID || !FASTLANE_KEY) {
+            console.error('Existing App Store Connect credentials are not available. No writes attempted.');
+            process.exit(1);
+          }
+          const enc = x => Buffer.from(JSON.stringify(x)).toString('base64url');
+          const now = Math.floor(Date.now()/1000);
+          const unsigned = enc({alg:'ES256', kid:FASTLANE_KEY_ID, typ:'JWT'}) + '.' + enc({
+            iss:FASTLANE_ISSUER_ID, iat:now, exp:now+600, aud:'appstoreconnect-v1'
+          });
+          const key = crypto.createPrivateKey(FASTLANE_KEY);
+          const jwt = unsigned + '.' + crypto.sign('sha256', Buffer.from(unsigned), {key, dsaEncoding:'ieee-p1363'}).toString('base64url');
+          async function get(url, label) {
+            const u = new URL(url, origin);
+            if (u.origin !== origin || !u.pathname.startsWith('/v1/')) throw Error('Unexpected API destination');
+            const r = await fetch(u, {method:'GET', headers:{authorization:'Bearer '+jwt}, redirect:'error'});
+            if (!r.ok) throw Error(label + ': HTTP ' + r.status);
+            return r.json();
+          }
+          function url(path, query) {
+            const u = new URL(path, origin);
+            for (const [k,v] of Object.entries(query)) u.searchParams.set(k,v);
+            return u.toString();
+          }
+          async function pages(first, label) {
+            const data = [], included = [];
+            let next=first;
+            for(let i=0;next && i<20;i++) {
+              const page = await get(next,label);
+              data.push(...(page.data||[])); included.push(...(page.included||[]));
+              next=page.links?.next;
+            }
+            if(next) throw Error(label+': incomplete pagination');
+            return {data,included};
+          }
+          (async()=>{
+            const apps = await pages(url('/v1/apps', {'filter[bundleId]':'com.'+TEAMID+'.loopkit.Loop','fields[apps]':'bundleId',limit:'20'}),'Find Loop');
+            if(apps.data.length!==1) throw Error('Expected exactly one existing Loop app');
+            const id = encodeURIComponent(apps.data[0].id);
+            const groups = await pages(url('/v1/apps/'+id+'/betaGroups', {'fields[betaGroups]':'isInternalGroup,hasAccessToAllBuilds,publicLinkEnabled',limit:'100'}),'Read beta groups');
+            const counts = [];
+            for (const group of groups.data) {
+              const testers=await pages(url('/v1/betaGroups/'+encodeURIComponent(group.id)+'/relationships/betaTesters',{limit:'100'}),'Count group testers');
+              counts.push({internal:group.attributes.isInternalGroup,automaticallyAllBuilds:group.attributes.hasAccessToAllBuilds,publicLink:group.attributes.publicLinkEnabled,testerCount:testers.data.length});
+            }
+            const unique=await pages(url('/v1/apps/'+id+'/betaTesters',{'fields[betaTesters]':'state',limit:'100'}),'Count app testers');
+            const builds = await pages(url('/v1/apps/'+id+'/builds', {'fields[builds]':'version,expired,expirationDate,processingState,preReleaseVersion,buildAudienceType','fields[preReleaseVersions]':'version','include':'preReleaseVersion',limit:'100'}),'Check existing builds');
+            const versions = new Map(builds.included.filter(x=>x.type==='preReleaseVersions').map(x=>[x.id,x.attributes.version]));
+            const available = builds.data.map(x=>({version:versions.get(x.relationships?.preReleaseVersion?.data?.id),build:x.attributes.version,expired:x.attributes.expired,expires:x.attributes.expirationDate,processingState:x.attributes.processingState,audience:x.attributes.buildAudienceType})).filter(x=>x.version==='3.17.0'||x.version==='3.17.1');
+            console.log('Confirmed exact existing Loop app. Read-only preflight; no build upload or distribution.');
+            console.log(JSON.stringify({testerCount:unique.data.length,groups:counts,builds:available}));
+          })().catch(e=>{console.error('Read-only preflight failed: '+e.message);process.exit(1);});
+          NODE
